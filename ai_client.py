@@ -14,6 +14,7 @@ class AIClient:
         username: str | None = None,
         password: str | None = None,
         api_key: str | None = None,
+        proxy: str | None = None,
         timeout: float = 300.0,
     ) -> None:
         self.url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
@@ -21,6 +22,8 @@ class AIClient:
         self.timeout = timeout
         self.last_usage: dict[str, int] | None = None
         self.session = requests.Session()
+        if proxy:
+            self.session.proxies = {"http": proxy, "https": proxy}
         if username and password:
             self.session.auth = (username, password)
         if api_key:
@@ -32,7 +35,8 @@ class AIClient:
             "messages": messages,
         }
         resp = self.session.post(self.url, json=payload, timeout=self.timeout)
-        resp.raise_for_status()
+        if not resp.ok:
+            raise RuntimeError(f"HTTP {resp.status_code} ({self.url}): {resp.text[:500]}")
         data = resp.json()
         usage = data.get("usage")
         self.last_usage = usage if isinstance(usage, dict) else None

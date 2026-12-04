@@ -253,6 +253,7 @@ def main() -> None:
             username=os.getenv("AI_USERNAME"),
             password=os.getenv("AI_PASSWORD"),
             api_key=os.getenv("AI_API_KEY"),
+            proxy=os.getenv("AI_PROXY"),
             timeout=float(os.getenv("AI_TIMEOUT", "300")),
         )
         cmd_bot(client, ai, args.interval, args.system)
