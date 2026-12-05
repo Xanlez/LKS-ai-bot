@@ -14,6 +14,10 @@ DEFAULT_MAX_CHARS = 16000
 _SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "footer"}
 _SKIP_IDS = {"nav-drawer", "page-footer", "footnote"}
 _BLOCK_TAGS = {"p", "div", "section", "article", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote"}
+_VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
 
 
 @dataclass(frozen=True)
@@ -49,12 +53,22 @@ class _MoodleHTMLParser(HTMLParser):
             self._main_chunks.append(chunk)
         self._all_chunks.append(chunk)
 
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "br" and self._skip_depth == 0:
+            self._emit("\n")
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
 
         if t == "title":
             self._in_title = True
+            return
+
+        if t in _VOID_TAGS:
+            if t == "br" and self._skip_depth == 0:
+                self._emit("\n")
             return
 
         if self._skip_depth > 0:
@@ -76,8 +90,6 @@ class _MoodleHTMLParser(HTMLParser):
         if t == "pre":
             self._pre_depth += 1
             self._emit("\n```\n")
-        elif t == "br":
-            self._emit("\n")
         elif t == "li":
             self._emit("\n- ")
         elif t in {"td", "th"}:
@@ -92,6 +104,8 @@ class _MoodleHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if t in _VOID_TAGS:
+            return
         if t == "title":
             self._in_title = False
             return
@@ -199,7 +213,10 @@ def build_vp_prompt(page: PageContent, instruction: str | None = None) -> str:
     task = (
         instruction.strip()
         if instruction and instruction.strip()
-        else "Проанализируй задания/материалы на этой странице и дай подробный ответ или решение по ним."
+        else (
+            "Ответь максимально кратко: без длинных рассуждений и воды, "
+            "только суть — готовые ответы/решения по заданиям или краткое описание того, что есть на странице."
+        )
     )
     title_line = f"Заголовок: {page.title}\n" if page.title else ""
     return (

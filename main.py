@@ -208,13 +208,37 @@ def cmd_bot(
         f"'?sc <cookie>' — сменить сессию, '?vp <url>' — анализ страницы. Ctrl+C для выхода."
     )
 
+    def _split_text_chunks(raw_text: str, max_len: int = 2800) -> list[str]:
+        if len(raw_text) <= max_len:
+            return [raw_text]
+        chunks: list[str] = []
+        current = ""
+        for line in raw_text.splitlines(keepends=True):
+            if len(line) > max_len:
+                if current:
+                    chunks.append(current.rstrip())
+                    current = ""
+                for i in range(0, len(line), max_len):
+                    chunks.append(line[i : i + max_len])
+                continue
+            if len(current) + len(line) > max_len:
+                chunks.append(current.rstrip())
+                current = line
+            else:
+                current += line
+        if current.strip():
+            chunks.append(current.rstrip())
+        return chunks or [raw_text[:max_len]]
+
     def send_reply(text: str) -> None:
         nonlocal last_seen_id
-        html_body = markdown_to_moodle_html(f"{BOT_PREFIX}{text}")
-        sent = client.send_message(html_body, textformat=1)
-        sent_ids.add(sent.id)
-        last_seen_id = max(last_seen_id, sent.id)
-        print(f"[OUT #{sent.id}] {sent.text}")
+        for idx, part in enumerate(_split_text_chunks(text)):
+            prefixed = f"{BOT_PREFIX}{part}" if idx == 0 else f"{BOT_PREFIX}(продолжение)\n{part}"
+            html_body = markdown_to_moodle_html(prefixed)
+            sent = client.send_message(html_body, textformat=1)
+            sent_ids.add(sent.id)
+            last_seen_id = max(last_seen_id, sent.id)
+            print(f"[OUT #{sent.id}] {sent.text}")
 
     while True:
         try:
