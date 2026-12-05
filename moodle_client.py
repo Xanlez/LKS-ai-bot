@@ -104,6 +104,34 @@ class MoodleSelfChatClient:
         self.userid: int | None = None
         self.conversation_id: int | None = None
 
+    def set_session(self, new_session: str) -> tuple[str, int]:
+        """Hot-swap MoodleSession cookie, verify it works, or roll back on failure."""
+        cleaned = new_session.strip()
+        if not cleaned:
+            raise ValueError("Пустое значение MoodleSession.")
+
+        old_cookie = self.session.cookies.get("MoodleSession")
+        old_sesskey = self.sesskey
+        old_userid = self.userid
+        old_conv_id = self.conversation_id
+
+        self.session.cookies.set("MoodleSession", cleaned)
+        self.sesskey = None
+        self.userid = None
+        self.conversation_id = None
+
+        try:
+            sesskey, userid = self.init_session()
+            self.get_self_conversation_id()
+            return sesskey, userid
+        except Exception:
+            if old_cookie is not None:
+                self.session.cookies.set("MoodleSession", old_cookie)
+            self.sesskey = old_sesskey
+            self.userid = old_userid
+            self.conversation_id = old_conv_id
+            raise
+
     def init_session(self) -> tuple[str, int]:
         """Fetch /my/courses.php to extract sesskey and userid and verify MoodleSession."""
         resp = self.session.get(f"{self.base_url}/my/courses.php", timeout=self.timeout, allow_redirects=True)
