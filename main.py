@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from ai_client import AIClient, ModelConfig, build_default_model_config, load_model_configs
 from moodle_client import MoodleSelfChatClient, markdown_to_moodle_html
+from page_analyzer import build_vp_prompt, fetch_and_extract_page
 
 BOT_PREFIX = "[AI] "
 
@@ -22,6 +23,28 @@ def load_dotenv(path: Path = Path(".env")) -> None:
             continue
         key, value = line.split("=", 1)
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def update_dotenv_var(key: str, value: str, path: Path = Path(".env")) -> bool:
+    os.environ[key] = value
+    if not path.exists():
+        return False
+    lines = path.read_text(encoding="utf-8").splitlines()
+    updated = False
+    new_lines: list[str] = []
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k, _ = stripped.split("=", 1)
+            if k.strip() == key:
+                new_lines.append(f"{key}={value}")
+                updated = True
+                continue
+        new_lines.append(raw_line)
+    if not updated:
+        new_lines.append(f"{key}={value}")
+    path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return True
 
 
 def format_ts(ts: int) -> str:
@@ -180,7 +203,8 @@ def cmd_bot(
     print(
         f"AI-бот запущен (userid={client.userid}, conversation_id={conv_id}, "
         f"model={active_config.model}, api={_short_host(active_config.base_url)}, last_seen_id={last_seen_id}).\n"
-        f"Триггер: сообщение с '?' в начале. '?c' — очистить контекст, '?mod status' / {keys_hint} — модели. Ctrl+C для выхода."
+        f"Триггер: сообщение с '?' в начале. '?c' — очистить контекст, '?mod status' / {keys_hint} — модели, "
+        f"'?sc <cookie>' — сменить сессию, '?vp <url>' — анализ страницы. Ctrl+C для выхода."
     )
 
     def send_reply(text: str) -> None:
@@ -224,6 +248,48 @@ def cmd_bot(
                     print(f"[CMD #{msg.id}] ?{prompt} -> {reply.splitlines()[0]}")
                     send_reply(reply)
                     continue
+
+                if prompt.lower() == "sc" or prompt.lower().startswith("sc "):
+                    new_session = prompt[2:].strip()
+                    if not new_session:
+                        send_reply("Использование: ?sc <новый_MoodleSession>")
+                        continue
+                    old_userid = client.userid
+                    try:
+                        _, new_userid = client.set_session(new_session)
+                    except Exception as exc:
+                        print(f"[CMD #{msg.id}] ?sc -> ошибка: {exc}", file=sys.stderr)
+                        send_reply(f"Не удалось сменить сессию (оставлена прежняя): {exc}")
+                        continue
+                    saved = update_dotenv_var("MOODLE_SESSION", new_session)
+                    if new_userid != old_userid:
+                        sent_ids.clear()
+                        latest = client.get_messages(limit=1)
+                        last_seen_id = latest[-1].id if latest else 0
+                    suffix = " Сохранено в .env." if saved else ""
+                    print(f"[CMD #{msg.id}] ?sc -> сессия обновлена (userid={new_userid})")
+                    send_reply(f"Сессия обновлена (userid={new_userid}).{suffix}")
+                    continue
+
+                if prompt.lower() == "vp" or prompt.lower().startswith("vp "):
+                    vp_arg = prompt[2:].strip()
+                    if not vp_arg:
+                        send_reply("Использование: ?vp <ссылка> [доп. вопрос]")
+                        continue
+                    parts = vp_arg.split(None, 1)
+                    page_url = parts[0].strip("<>")
+                    extra_instruction = parts[1] if len(parts) > 1 else None
+                    print(f"[CMD #{msg.id}] ?vp {page_url}")
+                    try:
+                        page = fetch_and_extract_page(page_url, moodle_client=client)
+                    except Exception as exc:
+                        print(f"[VP ERROR] {exc}", file=sys.stderr)
+                        send_reply(f"Ошибка загрузки страницы: {exc}")
+                        continue
+                    if not page.text:
+                        send_reply("На странице не найдено текстового содержимого.")
+                        continue
+                    prompt = build_vp_prompt(page, extra_instruction)
 
                 print(f"[IN  #{msg.id}] {prompt}")
                 history.append({"role": "user", "content": prompt})
