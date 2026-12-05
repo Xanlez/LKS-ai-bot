@@ -99,6 +99,7 @@ def cmd_echo(client: MoodleSelfChatClient, interval: float) -> None:
             break
         except Exception as exc:
             print(f"[WARN] {exc}", file=sys.stderr)
+            client.session.close()
 
         time.sleep(interval)
 
@@ -326,6 +327,7 @@ def cmd_bot(
             break
         except Exception as exc:
             print(f"[WARN] {exc}", file=sys.stderr)
+            client.session.close()
 
         time.sleep(interval)
 
@@ -353,11 +355,13 @@ def main() -> None:
     p_send = sub.add_parser("send", help="Отправить одно сообщение в Личное пространство")
     p_send.add_argument("text", help="Текст сообщения")
 
+    default_interval = float(os.getenv("MOODLE_INTERVAL", "5.0"))
+
     p_echo = sub.add_parser("echo", help="Тестовый эхо-бот (поллинг новых сообщений)")
-    p_echo.add_argument("--interval", type=float, default=3.0, help="Интервал опроса в секундах")
+    p_echo.add_argument("--interval", type=float, default=default_interval, help="Интервал опроса в секундах")
 
     p_bot = sub.add_parser("bot", help="Запустить AI-бота (реагирует на '?' и '?c')")
-    p_bot.add_argument("--interval", type=float, default=3.0, help="Интервал опроса в секундах")
+    p_bot.add_argument("--interval", type=float, default=default_interval, help="Интервал опроса в секундах")
     p_bot.add_argument("--model", default=os.getenv("AI_MODEL"), help="Модель нейронки (имя или ключ из AI_MODEL_<key>)")
     p_bot.add_argument("--system", default=os.getenv("AI_SYSTEM_PROMPT"), help="System prompt")
 
