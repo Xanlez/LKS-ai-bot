@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ai_client import AIClient, ModelConfig, build_default_model_config, load_model_configs
-from moodle_client import MoodleSelfChatClient
+from moodle_client import MoodleSelfChatClient, markdown_to_moodle_html
 
 BOT_PREFIX = "[AI] "
 
@@ -185,7 +185,8 @@ def cmd_bot(
 
     def send_reply(text: str) -> None:
         nonlocal last_seen_id
-        sent = client.send_message(f"{BOT_PREFIX}{text}")
+        html_body = markdown_to_moodle_html(f"{BOT_PREFIX}{text}")
+        sent = client.send_message(html_body, textformat=1)
         sent_ids.add(sent.id)
         last_seen_id = max(last_seen_id, sent.id)
         print(f"[OUT #{sent.id}] {sent.text}")

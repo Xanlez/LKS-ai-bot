@@ -7,14 +7,66 @@ import requests
 
 DEFAULT_BASE_URL = "https://moodle.siriusuniversity.ru"
 _TAG_RE = re.compile(r"<[^>]+>")
+_FENCED_CODE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\n(.*?)```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
 
 
 def strip_html(text: str) -> str:
     """Convert Moodle message HTML (e.g. <p>...</p>) to plain text."""
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
     text = re.sub(r"</p>\s*<p[^>]*>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</(pre|li|h[1-6])>", "\n", text, flags=re.IGNORECASE)
     text = _TAG_RE.sub("", text)
     return html.unescape(text).strip()
+
+
+def _format_prose_html(text: str) -> str:
+    """Format non-code-block Markdown prose into Moodle-safe HTML."""
+    inline_tokens: list[str] = []
+
+    def _save_inline(match: re.Match[str]) -> str:
+        idx = len(inline_tokens)
+        inline_tokens.append(f"<code>{html.escape(match.group(1))}</code>")
+        return f"\x00INLINE{idx}\x00"
+
+    text = _INLINE_CODE_RE.sub(_save_inline, text)
+    text = html.escape(text)
+    text = _HEADING_RE.sub(r"<strong>\1</strong>", text)
+    text = _BOLD_RE.sub(r"<strong>\1</strong>", text)
+
+    for idx, token in enumerate(inline_tokens):
+        text = text.replace(f"\x00INLINE{idx}\x00", token)
+
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", text.strip()) if p.strip()]
+    return "".join(f"<p>{p.replace(chr(10), '<br />')}</p>" for p in paragraphs)
+
+
+def markdown_to_moodle_html(text: str) -> str:
+    """Convert Markdown (including fenced code blocks) to Moodle-safe HTML."""
+    parts: list[str] = []
+    last_end = 0
+
+    for match in _FENCED_CODE_RE.finditer(text):
+        before = text[last_end : match.start()]
+        if before.strip():
+            parts.append(_format_prose_html(before))
+
+        lang = match.group(1).strip()
+        code = match.group(2).rstrip("\n")
+        escaped_code = html.escape(code)
+        if lang:
+            parts.append(f"<p><strong>{html.escape(lang)}:</strong></p><pre><code>{escaped_code}</code></pre>")
+        else:
+            parts.append(f"<pre><code>{escaped_code}</code></pre>")
+        last_end = match.end()
+
+    tail = text[last_end:]
+    if tail.strip():
+        parts.append(_format_prose_html(tail))
+
+    return "".join(parts) if parts else f"<p>{html.escape(text)}</p>"
 
 
 @dataclass
@@ -144,14 +196,20 @@ class MoodleSelfChatClient:
         messages.sort(key=lambda m: m.id)
         return messages
 
-    def send_message(self, text: str) -> MoodleMessage:
-        """Send a message to the self-conversation and return the created message."""
+    def send_message(self, text: str, textformat: int = 0) -> MoodleMessage:
+        """Send a message to the self-conversation and return the created message.
+
+        textformat: 0=FORMAT_MOODLE, 1=FORMAT_HTML, 2=FORMAT_PLAIN, 4=FORMAT_MARKDOWN.
+        """
         conv_id = self.get_self_conversation_id()
+        msg_payload: dict[str, Any] = {"text": text}
+        if textformat:
+            msg_payload["textformat"] = textformat
         data = self.call_ajax(
             "core_message_send_messages_to_conversation",
             {
                 "conversationid": conv_id,
-                "messages": [{"text": text}],
+                "messages": [msg_payload],
             },
         )
         m = data[0]
