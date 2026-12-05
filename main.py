@@ -5,15 +5,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from ai_client import AIClient
+from urllib.parse import urlparse
+
+from ai_client import AIClient, ModelConfig, build_default_model_config, load_model_configs
 from moodle_client import MoodleSelfChatClient
 
 BOT_PREFIX = "[AI] "
-
-AVAILABLE_MODELS: dict[str, tuple[str, str]] = {
-    "1": ("gemini-3.5-flash-lite", "быстрая, макс. лимиты"),
-    "2": ("gemini-3.8-flash", "умнее для кода и логики"),
-}
 
 
 def load_dotenv(path: Path = Path(".env")) -> None:
@@ -83,48 +80,107 @@ def cmd_echo(client: MoodleSelfChatClient, interval: float) -> None:
         time.sleep(interval)
 
 
-def format_mod_status(active_model: str, stats: dict[str, dict[str, int | str | None]]) -> str:
-    lines = [f"Текущая модель: {active_model}"]
-    for idx, (model_id, desc) in AVAILABLE_MODELS.items():
-        mark = " [активна]" if model_id == active_model else ""
-        st = stats.get(model_id, {})
+def _short_host(base_url: str) -> str:
+    parsed = urlparse(base_url)
+    return parsed.netloc or base_url
+
+
+def resolve_initial_model(requested: str | None, models: dict[str, ModelConfig]) -> ModelConfig:
+    if requested:
+        req = requested.strip()
+        if req.lower() in models:
+            return models[req.lower()]
+        for cfg in models.values():
+            if cfg.model == req:
+                return cfg
+        return build_default_model_config(req, key="custom")
+    return next(iter(models.values()))
+
+
+def _stats_key(cfg: ModelConfig) -> tuple[str, str]:
+    return (cfg.model, cfg.base_url)
+
+
+def format_mod_status(
+    active: ModelConfig,
+    models: dict[str, ModelConfig],
+    stats: dict[tuple[str, str], dict[str, int | str | None]],
+) -> str:
+    distinct_urls = {cfg.base_url for cfg in models.values()}
+    show_host = len(distinct_urls) > 1 or any(cfg.provider for cfg in models.values())
+
+    active_api = active.provider or _short_host(active.base_url)
+    lines = [f"Текущая модель: {active.model} ({active_api})"]
+    for key, cfg in models.items():
+        is_active = cfg.model == active.model and cfg.base_url == active.base_url
+        mark = " [активна]" if is_active else ""
+        st = stats.get(_stats_key(cfg), {})
         reqs = st.get("requests", 0)
         tokens = st.get("tokens", 0)
         err = st.get("last_error")
         err_part = f" | ошибка: {err}" if err else ""
-        lines.append(f"{idx}. {model_id} ({desc}){mark} — запросов: {reqs}, токенов: {tokens}{err_part}")
-    lines.append("Точные остатки квот Google API не отдаёт по ключу (см. aistudio.google.com).")
-    lines.append("Переключить: ?mod 1 или ?mod 2")
+        desc_part = f" ({cfg.description})" if cfg.description else ""
+        api_tag = ""
+        if show_host:
+            api_label = cfg.provider or _short_host(cfg.base_url)
+            api_tag = f" [{api_label}]"
+        lines.append(
+            f"{key}. {cfg.model}{desc_part}{api_tag}{mark} — запросов: {reqs}, токенов: {tokens}{err_part}"
+        )
+    keys_hint = " | ".join(f"?mod {k}" for k in models)
+    lines.append(f"Переключить: {keys_hint}")
     return "\n".join(lines)
 
 
 def handle_mod_command(
     arg: str,
+    active: ModelConfig,
+    models: dict[str, ModelConfig],
     ai: AIClient,
-    stats: dict[str, dict[str, int | str | None]],
-) -> str:
+    stats: dict[tuple[str, str], dict[str, int | str | None]],
+) -> tuple[str, ModelConfig | None]:
     sub = arg.strip().lower()
     if not sub or sub == "status":
-        return format_mod_status(ai.model, stats)
-    if sub in AVAILABLE_MODELS:
-        model_id, desc = AVAILABLE_MODELS[sub]
-        ai.model = model_id
-        return f"Модель переключена на {sub}: {model_id} ({desc})."
-    return "Использование: ?mod status | ?mod 1 | ?mod 2"
+        return format_mod_status(active, models, stats), None
+
+    chosen: ModelConfig | None = models.get(sub)
+    if chosen is None:
+        for cfg in models.values():
+            if cfg.model.lower() == sub:
+                chosen = cfg
+                break
+
+    if chosen is not None:
+        ai.apply_config(chosen)
+        desc_part = f" ({chosen.description})" if chosen.description else ""
+        api_label = chosen.provider or _short_host(chosen.base_url)
+        return f"Модель переключена на {chosen.key}: {chosen.model}{desc_part} [{api_label}].", chosen
+
+    keys_hint = " | ".join(f"?mod {k}" for k in models)
+    return f"Использование: ?mod status | {keys_hint}", None
 
 
-def cmd_bot(client: MoodleSelfChatClient, ai: AIClient, interval: float, system_prompt: str | None) -> None:
+def cmd_bot(
+    client: MoodleSelfChatClient,
+    ai: AIClient,
+    initial_config: ModelConfig,
+    models: dict[str, ModelConfig],
+    interval: float,
+    system_prompt: str | None,
+) -> None:
     conv_id = client.get_self_conversation_id()
     initial = client.get_messages(limit=1)
     last_seen_id = initial[-1].id if initial else 0
     sent_ids: set[int] = set()
     history: list[dict[str, str]] = []
-    model_stats: dict[str, dict[str, int | str | None]] = {}
+    model_stats: dict[tuple[str, str], dict[str, int | str | None]] = {}
+    active_config = initial_config
 
+    keys_hint = " / ".join(f"?mod {k}" for k in models)
     print(
         f"AI-бот запущен (userid={client.userid}, conversation_id={conv_id}, "
-        f"model={ai.model}, last_seen_id={last_seen_id}).\n"
-        f"Триггер: сообщение с '?' в начале. '?c' — очистить контекст, '?mod status' / '?mod 1' / '?mod 2' — модели. Ctrl+C для выхода."
+        f"model={active_config.model}, api={_short_host(active_config.base_url)}, last_seen_id={last_seen_id}).\n"
+        f"Триггер: сообщение с '?' в начале. '?c' — очистить контекст, '?mod status' / {keys_hint} — модели. Ctrl+C для выхода."
     )
 
     def send_reply(text: str) -> None:
@@ -161,7 +217,9 @@ def cmd_bot(client: MoodleSelfChatClient, ai: AIClient, interval: float, system_
 
                 if prompt.lower() == "mod" or prompt.lower().startswith("mod "):
                     mod_arg = prompt[3:]
-                    reply = handle_mod_command(mod_arg, ai, model_stats)
+                    reply, new_cfg = handle_mod_command(mod_arg, active_config, models, ai, model_stats)
+                    if new_cfg is not None:
+                        active_config = new_cfg
                     print(f"[CMD #{msg.id}] ?{prompt} -> {reply.splitlines()[0]}")
                     send_reply(reply)
                     continue
@@ -175,7 +233,10 @@ def cmd_bot(client: MoodleSelfChatClient, ai: AIClient, interval: float, system_
                     else list(history)
                 )
 
-                st = model_stats.setdefault(ai.model, {"requests": 0, "tokens": 0, "last_error": None})
+                st = model_stats.setdefault(
+                    _stats_key(active_config),
+                    {"requests": 0, "tokens": 0, "last_error": None},
+                )
                 try:
                     answer = ai.chat(req_messages)
                 except Exception as exc:
@@ -230,7 +291,7 @@ def main() -> None:
 
     p_bot = sub.add_parser("bot", help="Запустить AI-бота (реагирует на '?' и '?c')")
     p_bot.add_argument("--interval", type=float, default=3.0, help="Интервал опроса в секундах")
-    p_bot.add_argument("--model", default=os.getenv("AI_MODEL", "5.1.0"), help="Модель нейронки")
+    p_bot.add_argument("--model", default=os.getenv("AI_MODEL"), help="Модель нейронки (имя или ключ из AI_MODEL_<key>)")
     p_bot.add_argument("--system", default=os.getenv("AI_SYSTEM_PROMPT"), help="System prompt")
 
     args = parser.parse_args()
@@ -246,17 +307,11 @@ def main() -> None:
     elif args.command == "echo":
         cmd_echo(client, args.interval)
     elif args.command == "bot":
-        ai = AIClient(
-            base_url=os.getenv("AI_BASE_URL", "https://ai.xanlez.ru.net"),
-            model=args.model,
-            endpoint=os.getenv("AI_ENDPOINT", "/v1/chat/completions"),
-            username=os.getenv("AI_USERNAME"),
-            password=os.getenv("AI_PASSWORD"),
-            api_key=os.getenv("AI_API_KEY"),
-            proxy=os.getenv("AI_PROXY"),
-            timeout=float(os.getenv("AI_TIMEOUT", "300")),
-        )
-        cmd_bot(client, ai, args.interval, args.system)
+        models = load_model_configs()
+        initial_config = resolve_initial_model(args.model, models)
+        ai = AIClient()
+        ai.apply_config(initial_config)
+        cmd_bot(client, ai, initial_config, models, args.interval, args.system)
 
 
 if __name__ == "__main__":
